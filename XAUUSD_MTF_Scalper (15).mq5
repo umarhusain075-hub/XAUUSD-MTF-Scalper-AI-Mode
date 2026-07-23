@@ -2,7 +2,16 @@
 //|                                       XAUUSD_MTF_Scalper.mq5      |
 //|  EA scalping XAUUSD multi-timeframe: VWAP + EMA + StochRSI + ADX |
 //|  Bias di HTF, entry di LTF, filter volatilitas+spread, risk mgmt  |
-//|  v1.30 - Optimasi frekuensi entry (target: puluhan entry di M1)   |
+//|  v1.33 - Proteksi profit lock utk cegah equity giveback besar    |
+//|  Perubahan v1.33:                                                |
+//|   - Tambah Global Equity Profit Lock: kunci profit setelah akun   |
+//|     naik, tutup semua posisi jika giveback dari peak terlalu besar|
+//|   - Default risiko diturunkan agar profit besar tidak balik habis.|
+//|  Perubahan v1.32:                                                |
+//|   - Default dibuat MASIF: cap 600 trade/hari, pyramid 80 posisi,|
+//|     max 2 entry/candle M1 (lebih aman dari v1.32 awal).           |
+//|   - Risk per trade diperkecil, TP cepat, trailing aktif, daily DD |
+//|     dan kill switch diperketat agar agresif tapi tetap ada rem.   |
 //|  Perubahan vs v1.20:                                              |
 //|   1) Entry awal TIDAK LAGI wajib pas momen EMA cross (yg jarang   |
 //|      terjadi) - cukup "tren sedang selaras" (bias+EMA+ADX). Ini   |
@@ -21,7 +30,7 @@
 //|   - Auto-close semua posisi saat reversal EMA terkonfirmasi       |
 //+------------------------------------------------------------------+
 #property copyright "Educational template"
-#property version   "1.30"
+#property version   "1.33"
 #property strict
 #include <Trade\Trade.mqh>
 CTrade trade;
@@ -40,24 +49,24 @@ input int    InpDashboardXOffset       = 12;               // Jarak dashboard da
 input int    InpDashboardYOffset       = 20;               // Jarak dashboard dari tepi atas chart (px)
 
 input group "=== Indikator (period diturunkan agar lebih sensitif thd tren) ==="
-input int    InpEmaFast                = 5;             // EMA cepat (LTF) - sebelumnya 9
-input int    InpEmaSlow                = 13;            // EMA lambat (LTF) - sebelumnya 21
-input int    InpEmaBiasPeriod          = 34;            // EMA filter tren (HTF) - sebelumnya 50
-input int    InpRsiPeriod              = 7;             // Period RSI dasar utk StochRSI - sebelumnya 9
-input int    InpStochLen               = 7;             // Lookback Stochastic-of-RSI - sebelumnya 9
+input int    InpEmaFast                = 3;             // EMA cepat (LTF) - sebelumnya 9
+input int    InpEmaSlow                = 8;             // EMA lambat (LTF) - sebelumnya 21
+input int    InpEmaBiasPeriod          = 21;            // EMA filter tren (HTF) - sebelumnya 50
+input int    InpRsiPeriod              = 5;             // Period RSI dasar utk StochRSI - sebelumnya 9
+input int    InpStochLen               = 5;             // Lookback Stochastic-of-RSI - sebelumnya 9
 input int    InpStochOversold          = 20;            // Batas oversold
 input int    InpStochOverbought        = 80;            // Batas overbought
 
 input group "=== Filter volatilitas ==="
-input int    InpAtrPeriod              = 10;            // Period ATR - sebelumnya 14, sedikit lebih responsif
-input double InpMinAtrPips             = 15.0;          // ATR minimum (poin) - diturunkan dari 30 agar lebih banyak bar lolos filter volatilitas
+input int    InpAtrPeriod              = 7;             // Period ATR - sebelumnya 14, sedikit lebih responsif
+input double InpMinAtrPips             = 5.0;           // ATR minimum (poin) - diturunkan dari 30 agar lebih banyak bar lolos filter volatilitas
 input int    InpBBPeriod               = 20;            // Period Bollinger Band
 input double InpBBDeviation            = 2.0;           // Deviasi BB
-input double InpMinBBWidthPct          = 0.03;          // Lebar BB minimum (%) - diturunkan dari 0.08, filter sideways lebih longgar
+input double InpMinBBWidthPct          = 0.01;          // Lebar BB minimum (%) - diturunkan dari 0.08, filter sideways lebih longgar
 
 input group "=== Filter spread & sesi (khusus Gold) ==="
 input bool   InpUseSpreadFilter        = true;           // Aktifkan filter spread
-input double InpMaxSpreadUSD           = 0.50;           // Spread maksimum dalam USD
+input double InpMaxSpreadUSD           = 0.80;           // Spread maksimum dalam USD
 input bool   InpLogSpreadDebug         = false;          // Cetak spread aktual ke Journal
 input bool   InpUseSessionFilter       = false;          // Aktifkan filter jam trading
 input int    InpSessionStartHour       = 8;              // Jam mulai trading (waktu server broker)
@@ -73,57 +82,75 @@ enum ENUM_LOT_MODE
 input group "=== Position sizing ==="
 input ENUM_LOT_MODE InpLotMode         = LOT_MODE_RISK_PERCENT; // Mode penentuan lot
 input double InpFixedLot               = 0.01;           // Lot tetap (jika mode = Fixed)
-input double InpFullMarginUsagePercent = 70.0;           // % free margin yang dipakai (mode Full margin)
+input double InpFullMarginUsagePercent = 15.0;           // % free margin yang dipakai (mode Full margin)
 input int    InpMaxConcurrentPositions = 1;              // Maksimal posisi bersamaan (jika pyramiding OFF)
 
 input group "=== Scaling / Pyramiding (trend-following, sudah diperbaiki) ==="
 input bool   InpEnablePyramiding       = true;           // Terus nambah posisi searah tren selama tren masih valid
-input double InpMinFreeMarginBuffer    = 15.0;           // Berhenti nambah jika free margin < X% dari equity
-input int    InpMaxPyramidPositions    = 20;             // Hard cap jumlah posisi saat pyramiding - dinaikkan dari 10 agar bisa nambah lebih sering
-input int    InpPyramidMinBarsBetween  = 1;              // Jarak minimum (dlm bar LTF) antar penambahan posisi - diturunkan dari 3 agar lebih sering nambah
-input double InpPyramidMinAtrMove      = 0.2;            // Harga hrs bergerak min X * ATR searah tren sejak entry terakhir - diturunkan dari 0.5
+input double InpMinFreeMarginBuffer    = 50.0;           // Berhenti nambah jika free margin < X% dari equity
+input int    InpMaxPyramidPositions    = 80;            // Hard cap jumlah posisi saat pyramiding - diturunkan agar DD lebih terkendali
+input int    InpPyramidMinBarsBetween  = 0;              // Jarak minimum (dlm bar LTF) antar penambahan posisi - diturunkan dari 3 agar lebih sering nambah
+input double InpPyramidMinAtrMove      = 0.03;            // Harga hrs bergerak min X * ATR searah tren sejak entry terakhir - agresif utk target 250-1000 entry/hari
+input int    InpMaxEntriesPerBar       = 2;              // Rem mikro: maksimum entry per candle LTF agar tidak spam order tanpa batas saat tick ramai
 
 input group "=== Kekuatan Tren (ADX) - deteksi tren menguat/melemah ==="
-input int    InpAdxPeriod              = 10;             // Period ADX (diturunkan agar responsif)
-input double InpAdxMinForEntry         = 16.0;           // (Legacy/referensi) - skala atas ADX utk skor sekarang pakai InpAdxSuperStrong
+input int    InpAdxPeriod              = 7;              // Period ADX (diturunkan agar responsif)
+input double InpAdxMinForEntry         = 8.0;            // (Legacy/referensi) - skala atas ADX utk skor sekarang pakai InpAdxSuperStrong
 input double InpAdxWeakenLevel         = 8.0;            // Ambang longgar utk hold pyramid
-input double InpAdxScoreFloor          = 8.0;             // ADX di bawah ini kontribusi skor ADX = 0 (dianggap tanpa arah)
-input double InpAdxSuperStrong           = 35.0;         // Skala ATAS skor ADX - ADX >= ini dpt skor ADX PENUH (25/25)
+input double InpAdxScoreFloor          = 5.0;             // ADX di bawah ini kontribusi skor ADX = 0 (dianggap tanpa arah)
+input double InpAdxSuperStrong         = 24.0;           // Skala ATAS skor ADX - ADX >= ini dpt skor ADX PENUH (25/25)
 
 input group "=== Smart Decision Engine (skor 0-100, ganti AND keras) ==="
-input double InpMinEntryScore          = 60.0;            // Skor minimum utk ENTRY AWAL (skala 0-100). EMA 25 + ADX 25 + StochRSI 30 + VWAP 20
-input double InpMinPyramidScore        = 50.0;            // Skor minimum utk ENTRY TAMBAHAN/pyramid - lbh rendah krn tren sdh tervalidasi oleh posisi berjalan
+input double InpMinEntryScore          = 42.0;            // Skor minimum utk ENTRY AWAL (skala 0-100). EMA 25 + ADX 25 + StochRSI 30 + VWAP 20
+input double InpMinPyramidScore        = 35.0;            // Skor minimum utk ENTRY TAMBAHAN/pyramid - lbh rendah krn tren sdh tervalidasi oleh posisi berjalan
 
 input group "=== Debug ==="
 input bool   InpEnableDebugLog           = true;         // Cetak ke Journal alasan kenapa entry TIDAK terjadi tiap bar (utk diagnosa)
 input bool   InpCloseOnTrendReversal   = true;           // Tutup semua posisi otomatis jika EMA fast cross balik arah (reversal terkonfirmasi)
 
 input group "=== Stop Loss (jaring pengaman lebar - rem utama ada di Kill Switch) ==="
-input double InpSLAccountPercent       = 6.0;            // SL tiap posisi = rugi maksimal X% dari equity - dibuat LEBAR, bukan rem utama. Fungsinya jaga2 kalau EA/koneksi sempat offline (SL tetap ditahan server broker)
+input double InpSLAccountPercent       = 1.2;            // SL tiap posisi = rugi maksimal X% equity; diperkecil utk mode masif agar risiko per-leg tetap ringan
 input double InpSLShrinkPerLeg         = 0.0;             // Tidak lagi shrink per-leg - disederhanakan, SL flat semua leg
-input double InpSLMinPercent           = 6.0;             // Sama dgn base krn shrink=0 (parameter ttp ada, aktif lg kalau InpSLShrinkPerLeg diisi ulang)
-input double InpMinStopDistancePercent = 0.05;            // Jarak SL/TP minimum sbg % dari harga - floor teknis broker
+input double InpSLMinPercent           = 0.6;             // Batas minimum SL dinamis per-leg jika InpSLShrinkPerLeg diaktifkan ulang
+input double InpMinStopDistancePercent = 0.02;            // Jarak SL/TP minimum sbg % dari harga - floor teknis broker
 
 input group "=== Take Profit ==="
 input bool   InpUseAccountPercentTP    = true;           // true = TP berbasis % modal (target 1-2% per posisi); false = TP dari RR ratio
-input double InpTPAccountPercent       = 1.2;            // Target profit X% dari equity per entry - diturunkan dari 10 sesuai target "1-2% per posisi, masif"
+input double InpTPAccountPercent       = 0.18;            // Target profit kecil per entry agar rotasi posisi cepat utk mode 250-1000 entry/hari
 
 input group "=== Kill Switch (proteksi floating drawdown realtime) ==="
 input bool   InpEnableKillSwitch       = true;           // Aktifkan proteksi floating drawdown realtime
-input double InpMaxFloatingDrawdownPercent = 10.0;       // REM UTAMA: tutup paksa semua posisi jika floating DD (agregat) >= X% dari modal. Bisa dikecil/besarkan kapan saja dari input EA.
+input double InpMaxFloatingDrawdownPercent = 2.5;        // REM UTAMA: tutup paksa semua posisi jika floating DD agregat >= X% dari peak equity harian
 input bool   InpPauseAfterKillSwitch   = true;            // Berhenti entry baru sisa hari itu setelah kill switch aktif
 
+input group "=== Global Profit Lock (anti profit balik habis) ==="
+input bool   InpEnableGlobalProfitLock = true;            // Kunci profit total sejak EA start agar equity peak tidak dikembalikan ke market
+input double InpProfitLockStartPercent = 25.0;            // Profit lock aktif setelah equity naik >= X% dari equity awal EA
+input double InpMaxGivebackFromPeakPercent = 12.0;        // Jika sudah aktif, close all saat equity turun X% dari peak tertinggi
+input bool   InpPauseAfterProfitLock   = true;            // Setelah profit lock trigger, pause entry baru sampai EA di-restart/manual reset
+
 input group "=== Risk management ==="
-input double InpRiskPercent            = 0.75;           // Risk per trade (% equity), jika mode = Risk %
-input double InpRiskRewardRatio        = 1.3;            // Target TP = SL_distance * RR
-input bool   InpUseTrailing            = false;          // Trailing DIMATIKAN - disederhanakan sesuai permintaan: TP jalan langsung per-posisi, kill switch jadi rem agregat (tidak berlapis lg dgn trailing-lock)
+input double InpRiskPercent            = 0.015;           // Risk per trade (% equity), jika mode = Risk %
+input double InpRiskRewardRatio        = 0.75;           // Target TP = SL_distance * RR jika TP berbasis % akun dimatikan
+input bool   InpUseTrailing            = true;           // Trailing aktif sebagai pengunci profit cepat utk mode entry masif
 input double InpTrailingAtrMultiplier  = 1.0;             // Jarak trailing SETELAH aktif = ATR * multiplier (dinaikkan lg dari 0.75 krn skrg sudah ada floor+activation gate)
-input double InpTrailingActivatePercent = 0.4;            // Trailing BARU MULAI aktif setelah floating profit posisi >= X% equity - diturunkan dari 1.0 krn target TP skrg cuma 1.2%
-input double InpTrailingLockPercent     = 0.15;            // Begitu aktif, SL langsung dikunci minimal sejauh X% equity profit ("dikit di atas BEP") - diturunkan dari 0.5
-input int    InpMaxTradesPerDay        = 60;             // Batas jumlah entry per hari - dinaikkan dari 15 agar tidak membatasi saat entry lebih sering
-input int    InpMaxConsecLosses        = 4;              // Stop EA setelah N loss beruntun (hari itu)
-input double InpMaxDailyLossPercent    = 3.0;            // Stop EA jika rugi harian > X% equity
+input double InpTrailingActivatePercent = 0.10;          // Trailing BARU MULAI aktif setelah floating profit posisi >= X% equity - diturunkan dari 1.0 krn target TP skrg cuma 1.2%
+input double InpTrailingLockPercent     = 0.03;          // Begitu aktif, SL langsung dikunci minimal sejauh X% equity profit ("dikit di atas BEP") - diturunkan dari 0.5
+input int    InpMaxTradesPerDay        = 600;           // Batas jumlah entry per hari - tetap masif, tapi diturunkan utk mengurangi DD
+input int    InpMaxConsecLosses        = 12;             // Stop EA setelah N loss beruntun (hari itu)
+input double InpMaxDailyLossPercent    = 1.2;            // Stop EA jika rugi harian > X% equity
 input ulong  InpMagicNumber            = 990211;         // Magic number
+
+
+//------------------------------------------------------------------
+// FORWARD DECLARATIONS (helper baru dipanggil sebelum definisi fisiknya)
+//------------------------------------------------------------------
+bool CanOpenMoreThisBar(datetime barTime);
+void RegisterEntryForBar(datetime barTime);
+bool CheckGlobalProfitLock(double equity);
+double NormalizeLotVolume(double lots);
+double CalcFullMarginLot(ENUM_ORDER_TYPE orderType, double entryPrice,
+                         double minLot, double maxLot, double lotStep);
 
 //------------------------------------------------------------------
 // HANDLES & STATE
@@ -136,12 +163,19 @@ int      consecLosses            = 0;
 double   dayStartEquity          = 0;
 datetime currentDay              = 0;
 double   peakEquityToday         = 0;
+double   initialEquityAtStart     = 0;
+double   peakEquityAllTime        = 0;
 bool     killSwitchTriggeredToday = false;
+bool     profitLockTriggered      = false;
 
 // state khusus utk pyramiding trend-following
 double   lastPyramidEntryPrice   = 0;
 datetime lastPyramidEntryBarTime = 0;
 datetime lastDebugLogBarTime     = 0; // throttle debug log: max 1x print per bar, bukan tiap tick
+datetime currentEntryLimitBarTime = 0; // candle LTF aktif untuk penghitung entry mikro
+int      entriesThisBar          = 0; // jumlah entry pada candle LTF aktif
+double   cachedVwapValue         = 0; // cache VWAP supaya hitungan historis tidak diulang tiap tick
+datetime cachedVwapBarTime       = 0; // bar aktif yg dipakai utk cache VWAP
 
 //------------------------------------------------------------------
 // DASHBOARD & CHART OBJECTS
@@ -170,6 +204,9 @@ int OnInit()
      }
 
    trade.SetExpertMagicNumber(InpMagicNumber);
+   initialEquityAtStart = AccountInfoDouble(ACCOUNT_EQUITY);
+   peakEquityAllTime    = initialEquityAtStart;
+   profitLockTriggered  = false;
    ResetDailyState();
 
    if(InpShowIndicatorsOnChart)
@@ -232,11 +269,19 @@ void ResetDailyState()
    ObjectsDeleteAll(0, DASH_PREFIX+"VWAP_");
    prevVwapValue   = 0;
    prevVwapBarTime = 0;
+   cachedVwapValue = 0;
+   cachedVwapBarTime = 0;
+   currentEntryLimitBarTime = 0;
+   entriesThisBar = 0;
   }
 
 //+------------------------------------------------------------------+
 double CalcSessionVWAP()
   {
+   datetime activeBarTime = iTime(_Symbol, InpEntryTF, 0);
+   if(cachedVwapBarTime == activeBarTime && cachedVwapValue > 0)
+      return cachedVwapValue;
+
    MqlDateTime dt;
    TimeToStruct(TimeCurrent(), dt);
    dt.hour = 0; dt.min = 0; dt.sec = 0;
@@ -258,8 +303,16 @@ double CalcSessionVWAP()
       shift++;
       if(shift > 1500) break;
      }
-   if(sumV <= 0) return SymbolInfoDouble(_Symbol, SYMBOL_BID);
-   return sumPV/sumV;
+   if(sumV <= 0)
+     {
+      cachedVwapValue = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      cachedVwapBarTime = activeBarTime;
+      return cachedVwapValue;
+     }
+
+   cachedVwapValue = sumPV/sumV;
+   cachedVwapBarTime = activeBarTime;
+   return cachedVwapValue;
   }
 
 //+------------------------------------------------------------------+
@@ -312,8 +365,11 @@ SignalScore ComputeSignalScore(bool forLong, double emaFast, double emaSlow, dou
      }
 
    // --- ADX (0-25): linear dari InpAdxScoreFloor (skor 0) sampai InpAdxSuperStrong (skor 25) ---
-   if(adx > InpAdxScoreFloor)
-      s.adxScore = 25.0 * MathMin(1.0, (adx-InpAdxScoreFloor)/(InpAdxSuperStrong-InpAdxScoreFloor));
+   double adxRange = InpAdxSuperStrong - InpAdxScoreFloor;
+   if(adx > InpAdxScoreFloor && adxRange > 0)
+      s.adxScore = 25.0 * MathMin(1.0, (adx-InpAdxScoreFloor)/adxRange);
+   else if(adx > InpAdxScoreFloor)
+      s.adxScore = 25.0;
 
    // --- StochRSI (0-30): trapezoid, zona ideal beda utk long/short, tetap ada skor kecil di ekstrem ---
    double loZero, loFull, hiFull, hiZero;
@@ -465,7 +521,7 @@ void UpdateDashboard()
    double floatingDDPct = (peakEquityToday>0) ? (peakEquityToday-equity)/peakEquityToday*100.0 : 0;
 
    // --- TITLE ---
-   SetDashLabel(DASH_PREFIX+"TITLE", "XAUUSD MTF Scalper v1.30", clrWhite, InpDashboardXOffset+10, InpDashboardYOffset+8, 10);
+   SetDashLabel(DASH_PREFIX+"TITLE", "XAUUSD MTF Scalper v1.33 LOCK", clrWhite, InpDashboardXOffset+10, InpDashboardYOffset+8, 10);
 
    // --- BIAS HTF ---
    string biasTxt = biasLong ? "LONG" : (biasShort ? "SHORT" : "NETRAL");
@@ -529,9 +585,9 @@ void UpdateDashboard()
                 clrSilver, InpDashboardXOffset+10, InpDashboardYOffset+206, 9);
 
    // --- Kill switch ---
-   string killTxt = killSwitchTriggeredToday ? "AKTIF!" : "Standby";
-   SetDashLabel(DASH_PREFIX+"KILL", "Kill Switch: " + killTxt + "   FloatDD: " + DoubleToString(floatingDDPct,2) + "%",
-                killSwitchTriggeredToday ? clrTomato : clrSilver, InpDashboardXOffset+10, InpDashboardYOffset+228, 9);
+   string killTxt = killSwitchTriggeredToday ? "KILL" : (profitLockTriggered ? "PROFIT LOCK" : "Standby");
+   SetDashLabel(DASH_PREFIX+"KILL", "Risk Guard : " + killTxt + "   FloatDD: " + DoubleToString(floatingDDPct,2) + "%",
+                (killSwitchTriggeredToday || profitLockTriggered) ? clrTomato : clrSilver, InpDashboardXOffset+10, InpDashboardYOffset+228, 9);
 
    // --- Entry Quality / Score (poin #1 & #5 Smart Decision Engine) ---
    double activeScore, activeThreshold; string activeLabel; SignalScore activeBreakdown;
@@ -571,6 +627,33 @@ void UpdateDashboard()
   }
 
 //+------------------------------------------------------------------+
+bool CheckGlobalProfitLock(double equity)
+  {
+   if(!InpEnableGlobalProfitLock) return false;
+
+   if(initialEquityAtStart <= 0)
+      initialEquityAtStart = equity;
+
+   if(equity > peakEquityAllTime)
+      peakEquityAllTime = equity;
+
+   double profitFromStartPct = (initialEquityAtStart>0) ? (peakEquityAllTime-initialEquityAtStart)/initialEquityAtStart*100.0 : 0;
+   double givebackPct = (peakEquityAllTime>0) ? (peakEquityAllTime-equity)/peakEquityAllTime*100.0 : 0;
+
+   if(!profitLockTriggered && profitFromStartPct >= InpProfitLockStartPercent && givebackPct >= InpMaxGivebackFromPeakPercent)
+     {
+      Print("GLOBAL PROFIT LOCK AKTIF: equity peak ", DoubleToString(peakEquityAllTime,2),
+            " turun/giveback ", DoubleToString(givebackPct,2),
+            "% setelah profit ", DoubleToString(profitFromStartPct,2),
+            "% dari equity awal. Menutup semua posisi dan pause.");
+      CloseAllPositions();
+      profitLockTriggered = true;
+     }
+
+   return (profitLockTriggered && InpPauseAfterProfitLock);
+  }
+
+//+------------------------------------------------------------------+
 void OnTick()
   {
    UpdateDashboard(); // selalu jalan tiap tick, independen dari early-return logic trading di bawah
@@ -580,6 +663,9 @@ void OnTick()
    if(StructToTime(dt) != currentDay) ResetDailyState();
 
    double equity = AccountInfoDouble(ACCOUNT_EQUITY);
+
+   // --- GLOBAL PROFIT LOCK: proteksi agar equity yg sudah naik besar tidak balik habis ---
+   if(CheckGlobalProfitLock(equity)) return;
 
    // --- KILL SWITCH ---
    if(InpEnableKillSwitch)
@@ -636,7 +722,7 @@ void OnTick()
 
    double atr = atrBuf[0];
    double adx = adxBuf[0];
-   double bbWidthPct = (bbUpper[0]-bbLower[0]) / bbMid[0] * 100.0;
+   double bbWidthPct = (bbMid[0]>0) ? (bbUpper[0]-bbLower[0]) / bbMid[0] * 100.0 : 0;
 
    double pointsAtr = atr / _Point;
    if(pointsAtr < InpMinAtrPips) return;
@@ -780,10 +866,19 @@ void OnTick()
                   biasLong?"L":"-", biasShort?"S":"-", adx, stochRsi, reasons);
      }
 
+   if((finalLongSignal || finalShortSignal) && !CanOpenMoreThisBar(barTime))
+     {
+      if(InpEnableDebugLog && barTime != lastDebugLogBarTime)
+         PrintFormat("[EntryLimit %s] Maksimum entry per bar tercapai: %d/%d",
+                     TimeToString(barTime, TIME_DATE|TIME_MINUTES), entriesThisBar, InpMaxEntriesPerBar);
+      return;
+     }
+
    if(finalLongSignal)
      {
       if(OpenTrade(ORDER_TYPE_BUY, atr))
         {
+         RegisterEntryForBar(barTime);
          lastPyramidEntryPrice   = price;
          lastPyramidEntryBarTime = barTime;
         }
@@ -792,10 +887,35 @@ void OnTick()
      {
       if(OpenTrade(ORDER_TYPE_SELL, atr))
         {
+         RegisterEntryForBar(barTime);
          lastPyramidEntryPrice   = price;
          lastPyramidEntryBarTime = barTime;
         }
      }
+  }
+
+//+------------------------------------------------------------------+
+bool CanOpenMoreThisBar(datetime barTime)
+  {
+   if(currentEntryLimitBarTime != barTime)
+     {
+      currentEntryLimitBarTime = barTime;
+      entriesThisBar = 0;
+     }
+
+   return (InpMaxEntriesPerBar <= 0) || (entriesThisBar < InpMaxEntriesPerBar);
+  }
+
+//+------------------------------------------------------------------+
+void RegisterEntryForBar(datetime barTime)
+  {
+   if(currentEntryLimitBarTime != barTime)
+     {
+      currentEntryLimitBarTime = barTime;
+      entriesThisBar = 0;
+     }
+
+   entriesThisBar++;
   }
 
 //+------------------------------------------------------------------+
@@ -877,10 +997,27 @@ double CalcLotSize(double slDistancePrice, ENUM_ORDER_TYPE orderType, double ent
       lots = riskMoney/lossPerLot;
      }
 
-   lots = MathFloor(lots/lotStep)*lotStep;
+   lots = NormalizeLotVolume(MathFloor(lots/lotStep)*lotStep);
    if(lots<minLot) lots = minLot;
    if(lots>maxLot) lots = maxLot;
-   return lots;
+   return NormalizeLotVolume(lots);
+  }
+
+//+------------------------------------------------------------------+
+double NormalizeLotVolume(double lots)
+  {
+   double lotStep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   if(lotStep <= 0) return lots;
+
+   int digits = 0;
+   double step = lotStep;
+   while(digits < 8 && MathAbs(step - MathRound(step)) > 0.00000001)
+     {
+      step *= 10.0;
+      digits++;
+     }
+
+   return NormalizeDouble(lots, digits);
   }
 
 //+------------------------------------------------------------------+
@@ -901,7 +1038,7 @@ double CalcFullMarginLot(ENUM_ORDER_TYPE orderType, double entryPrice,
    if(marginPerLot<=0) return minLot;
 
    double lots = usableMargin / marginPerLot;
-   lots = MathFloor(lots/lotStep)*lotStep;
+   lots = NormalizeLotVolume(MathFloor(lots/lotStep)*lotStep);
 
    Print("[FullMargin] freeMargin=", DoubleToString(freeMargin,2),
          " usableMargin=", DoubleToString(usableMargin,2),
@@ -913,7 +1050,7 @@ double CalcFullMarginLot(ENUM_ORDER_TYPE orderType, double entryPrice,
      {
       if(OrderCalcMargin(orderType, _Symbol, lots, entryPrice, marginCheck) && marginCheck <= usableMargin)
          break;
-      lots -= lotStep;
+      lots = NormalizeLotVolume(lots - lotStep);
      }
 
    if(lots<minLot)
@@ -924,7 +1061,7 @@ double CalcFullMarginLot(ENUM_ORDER_TYPE orderType, double entryPrice,
       lots = minLot;
      }
    if(lots>maxLot) lots = maxLot;
-   return lots;
+   return NormalizeLotVolume(lots);
   }
 
 //+------------------------------------------------------------------+
